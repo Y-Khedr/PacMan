@@ -117,4 +117,3 @@ docs/             screenshots
 =======
 # PacMan
 PACMAN game using Java only
->>>>>>> 1fe6454dc50ac08533f666565440910ce23d48e8
