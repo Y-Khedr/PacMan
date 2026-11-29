@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Pac-Man in Java (Swing)
 
 A 2D Pac-Man clone written in Java with AWT/Swing (`JFrame`, `JPanel`, `javax.swing.Timer`, `KeyListener`).
@@ -113,3 +114,7 @@ src/*.png         sprites
 test/             headless tests (AiTest, MenuTest)
 docs/             screenshots
 ```
+=======
+# PacMan
+PACMAN game using Java only
+>>>>>>> 1fe6454dc50ac08533f666565440910ce23d48e8
