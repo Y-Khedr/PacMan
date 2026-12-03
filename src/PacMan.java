@@ -4,6 +4,8 @@ import java.awt.event.ActionListener;
 import java.awt.event.ActionEvent;
 import java.awt.event.KeyListener;
 import java.awt.event.KeyEvent;
+import java.awt.geom.Area;
+import java.awt.image.BufferedImage;
 import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.Random;
@@ -31,6 +33,10 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
         char type = ' ';
         int releaseTick = 0;
 
+        //where the block was one tick ago (only used to draw smooth movement between two ticks)
+        int prevX;
+        int prevY;
+
         //constructor for Block
         Block(Image image, int x, int y, int width, int height){
             this.x = x;
@@ -40,6 +46,8 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
             this.image = image;
             this.startx = x;
             this.starty = y;
+            this.prevX = x;
+            this.prevY = y;
         }
 
         void updateDirection(char direction){
@@ -81,6 +89,8 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
         void reset(){
             this.x = this.startx;
             this.y = this.starty;
+            this.prevX = this.startx;
+            this.prevY = this.starty;
         }
     }
 
@@ -152,6 +162,31 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
     boolean inMenu = true;
     boolean hellMode = false;
 
+    //UI state
+    final int hudHeight = 64;                 //score bar above the maze
+    int menuIndex = 0;                        //highlighted menu entry: 0 = NORMAL, 1 = HELL
+    boolean confirmReset = false;             //true after the first R on the menu: a second R erases the best scores
+    int readyTicks = 0;                       //"READY!" pause before play starts (1 tick = 50ms)
+    final int READY_TICKS = 40;               //2 seconds
+    int chompTicks = 0;                       //drives pacman's mouth animation
+    boolean pacmanMoved = false;              //did pacman move during the last tick?
+    long lastTickNanos = System.nanoTime();   //used to smooth movement between two game ticks
+    Timer renderLoop;                         //redraws ~60 times per second (the game logic still runs 20 ticks per second)
+    Image wallLayer;                          //the maze walls, drawn once into an image
+
+    //colours
+    final Color WALL_BLUE = new Color(33, 33, 222);
+    final Color WALL_FILL = new Color(8, 8, 40);
+    final Color PAC_YELLOW = new Color(255, 221, 0);
+    final Color PELLET = new Color(255, 228, 196);
+
+    //high scores (one per difficulty), kept in a small text file next to where the game is started
+    int highNormal = 0;
+    int highHell = 0;
+    int highAtStart = 0;                      //best score when the current game began (to show NEW HIGH SCORE)
+    boolean persistHighScores = true;
+    String highScorePath = "highscore.txt";
+
     //ghost AI settings (1 tick = 50ms)
     int ticks = 0;                       //counts game ticks since the last reset
     final int SCATTER_TICKS = 140;       //7 seconds: ghosts run to their own corner
@@ -163,7 +198,7 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
 
     //constructor for the class
     PacMan(){
-        setPreferredSize(new Dimension(boardWidth, boardHeight));
+        setPreferredSize(new Dimension(boardWidth, boardHeight + hudHeight));
         setBackground(Color.BLACK);
         
         addKeyListener(this);
@@ -183,11 +218,16 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
         pacmanRightImage = new ImageIcon(getClass().getResource("./pacmanRight.png")).getImage();
 
         loadMap();
+        wallLayer = buildWallLayer();
+        loadHighScores();
 
         //ever 50 mil sec, we will call rhe action performed function
-        //so every 20fps we will redraw the table
+        //(the game logic runs at 20 ticks per second)
         gameLoop = new Timer(50, this); 
         gameLoop.start();
+
+        //drawing runs separately at ~60 fps and slides things smoothly between two ticks
+        renderLoop = new Timer(16, e -> repaint()); //started in addNotify, i.e. only when the window exists
 
 
     }
@@ -249,59 +289,282 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
         }
 
     }
+    @Override
+    public void addNotify(){
+        super.addNotify();
+        renderLoop.start(); //smooth redraws only while the panel is really on screen
+    }
+
+    @Override
+    public void removeNotify(){
+        renderLoop.stop();
+        super.removeNotify();
+    }
+
+    Font font(int style, int size){
+        return new Font("Arial", style, size);
+    }
+
     public void paintComponent(Graphics g){
         super.paintComponent(g);
-        draw(g);
+        Graphics2D g2 = (Graphics2D) g.create();
+        //antialiasing for shapes and text, crisp (nearest neighbour) scaling for the pixel-art sprites
+        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        draw(g2);
+        g2.dispose();
     }
 
     public void draw(Graphics g){
+        Graphics2D g2 = (Graphics2D) g;
         if(inMenu){
-            drawMenu(g);
+            drawMenu(g2);
             return;
         }
-        g.drawImage(pacman.image, pacman.x, pacman.y, pacman.width, pacman.height, null);
-        
-        for(Block ghost: ghosts)
-            g.drawImage(ghost.image, ghost.x, ghost.y, ghost.width, ghost.height, null);
-        
-        for(Block wall: walls)
-            g.drawImage(wall.image, wall.x, wall.y, wall.width, wall.height, null);
-        
-        g.setColor(Color.WHITE);
+        drawHud(g2);
+
+        g2.translate(0, hudHeight); //everything below is drawn in maze coordinates, under the score bar
+        float a = tickProgress();
+
+        g2.drawImage(wallLayer, 0, 0, null);
+
+        g2.setColor(PELLET);
         for(Block food: foods)
-            g.fillRect(food.x, food.y, food.width, food.height);
+            g2.fillOval(food.x - 1, food.y - 1, food.width + 2, food.height + 2);
 
-        //Score
-        g.setFont(new Font("Arial", Font.PLAIN, 18));
+        for(Block ghost: ghosts){
+            int gx = Math.round(smooth(ghost.prevX, ghost.x, a));
+            int gy = Math.round(smooth(ghost.prevY, ghost.y, a));
+            g2.drawImage(ghost.image, gx, gy, ghost.width, ghost.height, null);
+        }
+
+        drawPacman(g2, a);
+
+        if(readyTicks > 0 && !gameOver){
+            g2.setColor(Color.BLACK);
+            g2.fillRect(boardWidth / 2 - 56, tileSize * 11 + 3, 112, 26); //hides the pellets behind the text
+            g2.setColor(PAC_YELLOW);
+            g2.setFont(font(Font.BOLD, 24));
+            centerText(g2, "READY!", tileSize * 11 + 25);
+        }
         if(gameOver){
-            g.drawString("Game Over: " + String.valueOf(score), tileSize/2, tileSize/2);
+            drawGameOver(g2);
+        }
+        g2.translate(0, -hudHeight);
+    }
 
+    //how far we are between the last tick (0) and the next one (1)
+    float tickProgress(){
+        if(inMenu || gameOver || readyTicks > 0 || !gameLoop.isRunning()){
+            return 1f;
+        }
+        float a = (System.nanoTime() - lastTickNanos) / 50_000_000f;
+        return Math.max(0f, Math.min(1f, a));
+    }
+
+    //a position between "from" (one tick ago) and "to" (now). Teleports (a reset, the tunnel) are not slid.
+    float smooth(int from, int to, float a){
+        if(Math.abs(to - from) > tileSize / 2){
+            return to;
+        }
+        return from + (to - from) * a;
+    }
+
+    //pacman is drawn as a chomping pie shape (so the mouth can animate) instead of four fixed sprites
+    void drawPacman(Graphics2D g, float a){
+        //the sprite that keyReleased picked still tells us which way he faces
+        char facing = pacman.image == pacmanUpImage ? 'U'
+                    : pacman.image == pacmanDownImage ? 'D'
+                    : pacman.image == pacmanLeftImage ? 'L' : 'R';
+        double open = 0.6; //standing still: mouth half open
+        if(pacmanMoved){
+            double phase = (chompTicks + a) % 4; //one chomp = 4 ticks = 200 ms
+            open = phase < 2 ? phase / 2 : (4 - phase) / 2; //closed -> open -> closed
+        }
+        int px = Math.round(smooth(pacman.prevX, pacman.x, a));
+        int py = Math.round(smooth(pacman.prevY, pacman.y, a));
+        drawPacmanShape(g, px, py, pacman.width, facing, open);
+    }
+
+    //a yellow pie with a mouth. open: 0 = almost closed, 1 = wide open
+    void drawPacmanShape(Graphics2D g, int x, int y, int size, char facing, double open){
+        int half = (int) Math.round(2 + 43 * open); //half the mouth angle, in degrees
+        int centre = facing == 'R' ? 0 : facing == 'U' ? 90 : facing == 'L' ? 180 : 270;
+        g.setColor(PAC_YELLOW);
+        g.fillArc(x + 1, y + 1, size - 2, size - 2, centre + half, 360 - 2 * half);
+    }
+
+    //the score bar above the maze
+    void drawHud(Graphics2D g){
+        g.setColor(new Color(8, 8, 20));
+        g.fillRect(0, 0, boardWidth, hudHeight);
+        g.setColor(WALL_BLUE);
+        g.fillRect(0, hudHeight - 3, boardWidth, 3);
+
+        //score
+        g.setFont(font(Font.BOLD, 12));
+        g.setColor(Color.GRAY);
+        g.drawString("SCORE", 20, 22);
+        g.setFont(font(Font.BOLD, 26));
+        g.setColor(Color.WHITE);
+        g.drawString(String.valueOf(score), 20, 52);
+
+        //best score of the current difficulty
+        g.setFont(font(Font.BOLD, 12));
+        g.setColor(Color.GRAY);
+        g.drawString("BEST", 190, 22);
+        g.setFont(font(Font.BOLD, 26));
+        g.setColor(PAC_YELLOW);
+        g.drawString(String.valueOf(currentHigh()), 190, 52);
+
+        //difficulty badge (top right)
+        String label = hellMode ? "HELL" : "NORMAL";
+        int badgeW = 88, badgeH = 22;
+        int badgeX = boardWidth - 20 - badgeW, badgeY = 8;
+        g.setColor(hellMode ? new Color(190, 25, 25) : new Color(70, 70, 110));
+        g.fillRoundRect(badgeX, badgeY, badgeW, badgeH, 22, 22);
+        g.setFont(font(Font.BOLD, 13));
+        g.setColor(Color.WHITE);
+        g.drawString(label, badgeX + (badgeW - g.getFontMetrics().stringWidth(label)) / 2, badgeY + 16);
+
+        //lives as small pacmans (bottom right)
+        int shown = Math.max(0, Math.min(lives, 6));
+        for(int i = 0; i < shown; i++){
+            drawPacmanShape(g, boardWidth - 20 - 22 - i * 28, 34, 22, 'R', 0.7);
+        }
+    }
+
+    void drawGameOver(Graphics2D g){
+        int w = 380, h = 190;
+        int x = (boardWidth - w) / 2, y = (boardHeight - h) / 2;
+        g.setColor(new Color(0, 0, 0, 215));
+        g.fillRoundRect(x, y, w, h, 28, 28);
+        g.setColor(hellMode ? new Color(190, 25, 25) : WALL_BLUE);
+        g.setStroke(new BasicStroke(3f));
+        g.drawRoundRect(x, y, w, h, 28, 28);
+
+        g.setColor(new Color(235, 50, 50));
+        g.setFont(font(Font.BOLD, 40));
+        centerText(g, "GAME OVER", y + 55);
+
+        g.setColor(Color.WHITE);
+        g.setFont(font(Font.BOLD, 22));
+        centerText(g, "SCORE  " + score, y + 92);
+
+        boolean newBest = score > 0 && score > highAtStart;
+        g.setFont(font(Font.BOLD, 17));
+        g.setColor(newBest ? PAC_YELLOW : Color.GRAY);
+        centerText(g, newBest ? "NEW HIGH SCORE!" : "BEST  " + currentHigh(), y + 122);
+
+        g.setColor(Color.LIGHT_GRAY);
+        g.setFont(font(Font.PLAIN, 15));
+        centerText(g, "SPACE: retry        M: menu", y + 158);
+    }
+
+    //the maze walls as ONE image, built once: dark shapes with a rounded blue outline
+    Image buildWallLayer(){
+        Area mass = new Area();
+        for(int r = 0; r < rowCount; r++){
+            int c = 0;
+            while(c < columnCount){
+                if(tileMap[r].charAt(c) == 'X'){
+                    int runStart = c;
+                    while(c < columnCount && tileMap[r].charAt(c) == 'X') c++;
+                    //one rectangle for a whole run of walls in this row (much faster than one per tile)
+                    mass.add(new Area(new Rectangle(runStart * tileSize, r * tileSize, (c - runStart) * tileSize, tileSize)));
+                }
+                else{
+                    c++;
+                }
+            }
+        }
+        //round the outside corners: shrink the shape, then grow it back with round joins
+        float radius = 7f;
+        Area shrunk = new Area(mass);
+        shrunk.subtract(new Area(new BasicStroke(radius * 2).createStrokedShape(mass)));
+        Area rounded = new Area(shrunk);
+        rounded.add(new Area(new BasicStroke(radius * 2, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND).createStrokedShape(shrunk)));
+
+        BufferedImage img = new BufferedImage(boardWidth, boardHeight, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = img.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setColor(WALL_FILL);
+        g.fill(rounded);
+        g.setColor(WALL_BLUE);
+        g.setStroke(new BasicStroke(3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+        g.draw(rounded);
+        g.dispose();
+        return img;
+    }
+
+    // ---------------------------------------------------------------- high scores
+    void loadHighScores(){
+        String path = System.getProperty("pacman.highscore"); //tests can point this elsewhere, or use "none"
+        if(path != null){
+            persistHighScores = !path.equals("none");
+            if(persistHighScores) highScorePath = path;
         }
         else{
-            g.drawString("x" + String.valueOf(lives) + " Score: "+ String.valueOf(score), tileSize/2, tileSize/2);
+            persistHighScores = !GraphicsEnvironment.isHeadless(); //no files from window-less test runs
         }
-
-        //difficulty label (top right)
-        String label = hellMode ? "HELL" : "NORMAL";
-        int labelWidth = g.getFontMetrics().stringWidth(label);
-        int labelX = boardWidth - tileSize/2 - labelWidth;
-        g.setColor(Color.BLACK);
-        g.fillRect(labelX - 4, 0, labelWidth + 8, tileSize/2 + 8); //dark backing so the label is readable on the wall tiles
-        g.setColor(hellMode ? Color.RED : Color.WHITE);
-        g.drawString(label, labelX, tileSize/2);
-
-        if(gameOver){
-            g.setColor(Color.BLACK);
-            g.fillRect(0, boardHeight/2 - 24, boardWidth, 48);
-            g.setColor(Color.YELLOW);
-            g.setFont(new Font("Arial", Font.BOLD, 20));
-            centerText(g, "SPACE = retry     M = menu", boardHeight/2 + 7);
+        if(!persistHighScores) return;
+        try{
+            for(String line : java.nio.file.Files.readAllLines(java.nio.file.Paths.get(highScorePath))){
+                String[] kv = line.split("=");
+                if(kv.length != 2) continue;
+                int value = Math.max(0, Integer.parseInt(kv[1].trim()));
+                if(kv[0].trim().equals("normal")) highNormal = value;
+                else if(kv[0].trim().equals("hell")) highHell = value;
+            }
         }
-
+        catch(Exception ex){
+            //no file yet (or it is unreadable): start from 0
+        }
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> saveHighScores())); //also save when the window is closed
     }
-    
+
+    void saveHighScores(){
+        if(!persistHighScores) return;
+        try{
+            String text = "normal=" + highNormal + "\nhell=" + highHell + "\n";
+            java.nio.file.Files.write(java.nio.file.Paths.get(highScorePath), text.getBytes());
+        }
+        catch(Exception ex){
+            //could not write (read-only folder?): the game still works, the score just is not kept
+        }
+    }
+
+    //erase both best scores (and the saved file content) - used by pressing R twice on the menu
+    void resetHighScores(){
+        highNormal = 0;
+        highHell = 0;
+        highAtStart = 0;
+        saveHighScores();
+    }
+
+    int currentHigh(){
+        return hellMode ? highHell : highNormal;
+    }
+
+    void bumpHighScore(){
+        if(hellMode){
+            if(score > highHell) highHell = score;
+        }
+        else if(score > highNormal){
+            highNormal = score;
+        }
+    }
+
     public void move(){
         ticks++;
+        pacman.prevX = pacman.x;
+        pacman.prevY = pacman.y;
+        for(Block ghost:ghosts){
+            ghost.prevX = ghost.x;
+            ghost.prevY = ghost.y;
+        }
         pacman.x += pacman.velocityX;
         pacman.y += pacman.velocityY;
 
@@ -317,6 +580,9 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
         //tunnel wrap: leaving the board on one side of the middle row brings pacman back on the other side
         if(pacman.x + pacman.width <= 0) pacman.x = boardWidth;
         else if(pacman.x >= boardWidth) pacman.x = -pacman.width;
+
+        pacmanMoved = pacman.x != pacman.prevX || pacman.y != pacman.prevY;
+        if(pacmanMoved) chompTicks++; //drives the mouth animation
 
         //checking ghost collisions
         for(Block ghost:ghosts){
@@ -368,6 +634,7 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
             }
         }
         foods.remove(foodEaten);
+        bumpHighScore();
         if(foods.isEmpty()){
             loadMap();
             resetPositions();
@@ -536,6 +803,14 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
                 ghost.updateDirection(newDirection);
             }
         }
+        pacman.prevX = pacman.x;
+        pacman.prevY = pacman.y;
+        for(Block ghost:ghosts){
+            ghost.prevX = ghost.x;
+            ghost.prevY = ghost.y;
+        }
+        pacmanMoved = false;
+        readyTicks = READY_TICKS; //"READY!" pause (only the timer-driven game loop waits, move() itself does not)
         ticks = 0; //release timers start again (HELL only)
     }
 
@@ -547,11 +822,16 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
         score = 0;
         gameOver = false;
         resetPositions();
+        menuIndex = hell ? 1 : 0;
+        highAtStart = currentHigh();
+        lastTickNanos = System.nanoTime();
         inMenu = false;
         gameLoop.start(); //does nothing if the loop is already running
     }
 
     public void showMenu(){
+        saveHighScores();
+        confirmReset = false;
         inMenu = true;
         repaint();
     }
@@ -561,32 +841,84 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
         g.drawString(text, (boardWidth - g.getFontMetrics().stringWidth(text)) / 2, y);
     }
 
-    public void drawMenu(Graphics g){
-        g.setColor(Color.YELLOW);
-        g.setFont(new Font("Arial", Font.BOLD, 56));
-        centerText(g, "PAC-MAN", 170);
+    public void drawMenu(Graphics2D g){
+        int w = boardWidth, h = boardHeight + hudHeight;
+        long t = System.nanoTime() / 1_000_000L; //milliseconds: drives the small animations
+        double phase = (t % 400) / 100.0;        //a chomp cycle: 0..4
+        double open = phase < 2 ? phase / 2 : (4 - phase) / 2;
 
-        g.setColor(Color.WHITE);
-        g.setFont(new Font("Arial", Font.PLAIN, 22));
-        centerText(g, "Choose a difficulty", 240);
+        g.setPaint(new GradientPaint(0, 0, new Color(8, 8, 44), 0, h, Color.BLACK));
+        g.fillRect(0, 0, w, h);
 
-        g.setColor(Color.WHITE);
-        g.setFont(new Font("Arial", Font.BOLD, 32));
-        centerText(g, "1  -  NORMAL", 330);
-        g.setColor(Color.LIGHT_GRAY);
-        g.setFont(new Font("Arial", Font.PLAIN, 16));
-        centerText(g, "ghosts wander around randomly", 358);
+        //title with a blue drop shadow
+        g.setFont(font(Font.BOLD, 74));
+        g.setColor(WALL_BLUE);
+        centerText(g, "PAC-MAN", 153);
+        g.setColor(PAC_YELLOW);
+        centerText(g, "PAC-MAN", 150);
 
-        g.setColor(Color.RED);
-        g.setFont(new Font("Arial", Font.BOLD, 32));
-        centerText(g, "2  -  HELL", 440);
-        g.setColor(Color.LIGHT_GRAY);
-        g.setFont(new Font("Arial", Font.PLAIN, 16));
-        centerText(g, "ghosts hunt you with shortest-path search (BFS)", 468);
+        //pacman chased by the four ghosts across the screen
+        int px = (int) ((t / 6) % (w + 340)) - 60;
+        Image[] chasers = {redGhostImage, pinkGhostImage, blueGhostImage, orangeGhostImage};
+        for(int i = 0; i < chasers.length; i++){
+            g.drawImage(chasers[i], px - 52 * (i + 1), 190, tileSize, tileSize, null);
+        }
+        drawPacmanShape(g, px, 190, tileSize, 'R', open);
 
+        //the two difficulty cards
+        String[] names = {"NORMAL", "HELL"};
+        String[] notes = {"Ghosts wander around randomly", "Ghosts hunt you with shortest-path search"};
+        Color[] accent = {new Color(110, 170, 255), new Color(235, 50, 50)};
+        int[] best = {highNormal, highHell};
+        int cardW = 440, cardH = 86, cardX = (w - cardW) / 2;
+        for(int i = 0; i < 2; i++){
+            int y = 290 + i * 114;
+            boolean selected = (i == menuIndex);
+            g.setColor(selected ? new Color(24, 24, 78) : new Color(12, 12, 32));
+            g.fillRoundRect(cardX, y, cardW, cardH, 26, 26);
+            g.setColor(selected ? accent[i] : new Color(60, 60, 95));
+            g.setStroke(new BasicStroke(selected ? 4f : 2f));
+            g.drawRoundRect(cardX, y, cardW, cardH, 26, 26);
+
+            g.setFont(font(Font.BOLD, 32));
+            g.setColor(selected ? accent[i] : Color.LIGHT_GRAY);
+            g.drawString((i + 1) + "  " + names[i], cardX + 30, y + 40);
+            g.setFont(font(Font.PLAIN, 15));
+            g.setColor(selected ? Color.WHITE : Color.GRAY);
+            g.drawString(notes[i], cardX + 30, y + 66);
+
+            //the best score of that difficulty, right side of the card
+            g.setFont(font(Font.BOLD, 12));
+            g.setColor(Color.GRAY);
+            g.drawString("BEST", cardX + cardW - 26 - g.getFontMetrics().stringWidth("BEST"), y + 30);
+            g.setFont(font(Font.BOLD, 22));
+            g.setColor(PAC_YELLOW);
+            String value = String.valueOf(best[i]);
+            g.drawString(value, cardX + cardW - 26 - g.getFontMetrics().stringWidth(value), y + 58);
+
+            if(selected){ //a chomping pointer next to the highlighted card
+                drawPacmanShape(g, cardX - 40, y + cardH / 2 - 13, 26, 'R', open);
+            }
+        }
+        g.setStroke(new BasicStroke(1f));
+
+        if(confirmReset){ //waiting for the second R
+            g.setFont(font(Font.BOLD, 17));
+            g.setColor(new Color(235, 50, 50));
+            centerText(g, "Press R again to ERASE both best scores", 552);
+            g.setFont(font(Font.PLAIN, 13));
+            g.setColor(Color.LIGHT_GRAY);
+            centerText(g, "(any other key cancels)", 574);
+        }
+        else if((t / 500) % 2 == 0){ //blinking prompt
+            g.setFont(font(Font.BOLD, 20));
+            g.setColor(PAC_YELLOW);
+            centerText(g, "PRESS ENTER TO START", 560);
+        }
+        g.setFont(font(Font.PLAIN, 13));
         g.setColor(Color.GRAY);
-        g.setFont(new Font("Arial", Font.PLAIN, 14));
-        centerText(g, "Arrow keys: move     M: back to this menu", boardHeight - 50);
+        centerText(g, "UP / DOWN: choose      1 / 2: quick start      R: reset best scores", h - 66);
+        centerText(g, "Arrow keys: move      M: menu      SPACE: retry after game over", h - 44);
     }
 
     @Override
@@ -595,9 +927,16 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
             repaint();
             return;
         }
+        if(readyTicks > 0){ //"READY!" pause: nothing moves yet
+            readyTicks--;
+            repaint();
+            return;
+        }
         move();
+        lastTickNanos = System.nanoTime();
         repaint();
         if(gameOver){
+            saveHighScores();
             gameLoop.stop();
         }
     }
@@ -610,10 +949,26 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
     @Override
     public void keyReleased(KeyEvent e){
 
-        //difficulty menu: 1 / N = NORMAL, 2 / H = HELL
+        //difficulty menu: UP/DOWN choose, ENTER/SPACE start, or 1 / N = NORMAL and 2 / H = HELL directly
         if(inMenu){
             int key = e.getKeyCode();
-            if(key == KeyEvent.VK_1 || key == KeyEvent.VK_NUMPAD1 || key == KeyEvent.VK_N){
+            if(key == KeyEvent.VK_R){ //press R twice to erase both best scores
+                if(confirmReset){
+                    resetHighScores();
+                }
+                confirmReset = !confirmReset;
+                repaint();
+                return;
+            }
+            confirmReset = false; //any other key cancels the question
+            if(key == KeyEvent.VK_UP || key == KeyEvent.VK_DOWN || key == KeyEvent.VK_W || key == KeyEvent.VK_S){
+                menuIndex = 1 - menuIndex;
+                repaint();
+            }
+            else if(key == KeyEvent.VK_ENTER || key == KeyEvent.VK_SPACE){
+                startGame(menuIndex == 1);
+            }
+            else if(key == KeyEvent.VK_1 || key == KeyEvent.VK_NUMPAD1 || key == KeyEvent.VK_N){
                 startGame(false);
             }
             else if(key == KeyEvent.VK_2 || key == KeyEvent.VK_NUMPAD2 || key == KeyEvent.VK_H){
@@ -625,6 +980,9 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
             showMenu();
             return;
         }
+        if(readyTicks > 0 && !gameOver){
+            return; //steering is ignored during the READY! pause
+        }
 
         if(gameOver && e.getKeyCode() == KeyEvent.VK_SPACE){
             loadMap();
@@ -632,6 +990,8 @@ public class PacMan extends JPanel implements ActionListener, KeyListener{
             lives = 3;
             score = 0;
             gameOver = false;
+            highAtStart = currentHigh();
+            lastTickNanos = System.nanoTime();
             gameLoop.start();
         }
         //System.out.println("KeyEvent: " + e.getKeyCode());

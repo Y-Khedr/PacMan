@@ -15,13 +15,22 @@ public class MenuTest {
         String before = ghostsSnap(g); int px = g.pacman.x, py = g.pacman.y; char pdir = g.pacman.direction;
         ticks(g, 200);
         check(before.equals(ghostsSnap(g)) && px == g.pacman.x && py == g.pacman.y, "nothing moves while the menu is showing (200 ticks)");
-        key(g, KeyEvent.VK_UP); key(g, KeyEvent.VK_SPACE); key(g, KeyEvent.VK_M);
-        check(g.inMenu && g.pacman.direction == pdir, "arrow keys / space / M do nothing on the menu");
+        key(g, KeyEvent.VK_M);
+        check(g.inMenu, "M does nothing on the menu");
+        int idx = g.menuIndex; key(g, KeyEvent.VK_DOWN);
+        check(g.inMenu && g.menuIndex != idx && g.pacman.direction == pdir, "arrow keys only move the menu highlight");
+        key(g, KeyEvent.VK_UP);
+        check(g.inMenu && g.menuIndex == idx, "UP moves the highlight back");
+        key(g, KeyEvent.VK_DOWN); key(g, KeyEvent.VK_ENTER);
+        check(!g.inMenu && g.hellMode, "DOWN then ENTER starts HELL");
+        key(g, KeyEvent.VK_M); key(g, KeyEvent.VK_UP); key(g, KeyEvent.VK_SPACE);
+        check(!g.inMenu && !g.hellMode, "UP then SPACE starts NORMAL");
+        key(g, KeyEvent.VK_M);
 
         key(g, KeyEvent.VK_1);
         check(!g.inMenu && !g.hellMode, "key 1 starts NORMAL");
         g.gameLoop.stop();
-        ticks(g, 40);
+        ticks(g, g.READY_TICKS + 40);   // the READY! pause first, then play
         check(!ghostsSnap(g).equals(before), "ghosts move in NORMAL");
 
         key(g, KeyEvent.VK_M);
@@ -50,6 +59,7 @@ public class MenuTest {
 
         // arrow keys still steer Pac-Man in a running game
         g.gameLoop.stop();
+        g.readyTicks = 0;               // steering is ignored during the READY! pause
         key(g, KeyEvent.VK_LEFT);
         check(g.pacman.direction == 'L', "arrow keys still steer Pac-Man in a game");
 

@@ -10,7 +10,6 @@ public class App {
 
         JFrame frame = new JFrame("Pac Man");
         frame.setSize(boardWidth, boardHeight);
-        frame.setLocationRelativeTo(null);
         frame.setResizable(false);
         frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
 
@@ -18,6 +17,7 @@ public class App {
         PacMan pacmanGame = new PacMan();
         frame.add(pacmanGame);
         frame.pack();
+        frame.setLocationRelativeTo(null); //centre after packing, so the final window size is used
 
         pacmanGame.requestFocus();
         //after setting everything up, we make the game visible
