@@ -134,3 +134,9 @@ src/*.png         sprites
 test/             headless tests (AiTest, MenuTest, UiTest)
 docs/             screenshots
 ```
+<<<<<<< HEAD
+=======
+=======
+# PacMan
+PACMAN game using Java only
+>>>>>>> a5b2d37801c9d9a44d60d4f54b596be3c0e5cc25
